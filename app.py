@@ -1,111 +1,98 @@
-import os
+import hmac
 
-from flask import Flask, request, jsonify, render_template, redirect
-from datetime import datetime
 import psycopg
-from psycopg.rows import dict_row  # Added to make rows act like dictionaries
-from dotenv import load_dotenv
+from flask import Flask, request, jsonify, render_template, redirect, abort
+from psycopg.rows import dict_row
 
-load_dotenv()
+from config import DB_URL, JAR_ID, JAR_TITLE, require_secret
+from database import init_db, save_transaction
+from mono import activate_webhook
 
-
-from mono import *
+WEBHOOK_SECRET = require_secret("WEBHOOK_SECRET")
+ADMIN_SECRET = require_secret("ADMIN_SECRET")
 
 app = Flask(__name__)
-TITLE = "Общак Центурії"
-
-DB_URL = os.getenv("DATABASE_URL")
-
-def init_db():
-    # Тепер підключаємося через рядок DB_URL
-    with psycopg.connect(DB_URL) as conn:
-        with conn.cursor() as cursor:
-            cursor.execute('''
-                           CREATE TABLE IF NOT EXISTS transactions
-                           (
-                               id SERIAL PRIMARY KEY,
-                               description TEXT,
-                               amount NUMERIC,
-                               timestamp TIMESTAMP,
-                               balance NUMERIC
-                           )
-                           ''')
 
 init_db()
+
+
+def check_secret(given: str, expected: str):
+    # 404, щоб не підказувати, що маршрут існує
+    if not hmac.compare_digest(given.encode(), expected.encode()):
+        abort(404)
+
+
 @app.route("/")
 def show_statement():
     with psycopg.connect(DB_URL) as conn:
         with conn.cursor(row_factory=dict_row) as cursor:
-            cursor.execute('SELECT description, amount, timestamp, balance FROM transactions WHERE ABS(amount) >= 1 ORDER BY id DESC')
+            cursor.execute('SELECT description, amount, timestamp, balance FROM transactions '
+                           'ORDER BY timestamp DESC, id DESC')
             rows = cursor.fetchall()
 
-    if rows and rows[0]['balance'] is not None:
-        current_balance = float(rows[0]['balance'])
-    else:
-        current_balance = 0.0
+    current_balance = float(rows[0]["balance"] or 0) if rows else 0.0
 
-    transactions = []
-    for row in rows:
-        transactions.append({
+    transactions = [
+        {
             "description": row["description"],
-            "amount": float(row["amount"]) if row["amount"] else 0.0,
-            "time": row["timestamp"].strftime("%d.%m.%Y %H:%M") if isinstance(row["timestamp"], datetime) else row[
-                "timestamp"],
-            "balance": float(row["balance"]) if row["balance"] else 0.0
-        })
+            "amount": float(row["amount"] or 0),
+            "time": row["timestamp"].strftime("%d.%m.%Y %H:%M"),
+            "balance": float(row["balance"] or 0),
+        }
+        for row in rows
+        if abs(row["amount"] or 0) >= 1
+    ]
 
     return render_template(
         "index.html",
-        jar_name=TITLE,
+        jar_name=JAR_TITLE,
         balance=round(current_balance, 2),
         transactions=transactions
     )
 
 
-@app.route("/mono-webhook", methods=["POST"])
-def mono_webhook():
-    req_data = request.json
+# GET потрібен: Monobank перевіряє ним адресу під час реєстрації вебхука
+@app.route("/mono-webhook/<secret>", methods=["GET", "POST"])
+def mono_webhook(secret):
+    check_secret(secret, WEBHOOK_SECRET)
 
-    if req_data and req_data.get('type') == 'StatementItem':
+    if request.method == "GET":
+        return jsonify({"status": "ok"}), 200
 
-        # Безпечно дістаємо account
-        account_id = req_data.get('data', {}).get('account')
-        TARGET_JAR_ID = 'nwxAv5X9hnzaHWK6y7P86axFL9FG91g'
+    req_data = request.get_json(silent=True)
+    if not isinstance(req_data, dict):
+        return jsonify({"status": "error"}), 400
 
-        if account_id != TARGET_JAR_ID:
-            print(f"⏭️ Пропущено транзакцію з іншої картки/рахунку")
-            return jsonify({"status": "ignored"}), 200
+    if req_data.get("type") != "StatementItem":
+        return jsonify({"status": "ignored"}), 200
 
-        tx_data = req_data.get('data', {}).get('statementItem', {})
+    data = req_data.get("data")
+    if not isinstance(data, dict):
+        return jsonify({"status": "error"}), 400
 
-        if not tx_data:
-            return jsonify({"status": "error"}), 400
+    if data.get("account") != JAR_ID:
+        return jsonify({"status": "ignored"}), 200
 
-        amount = tx_data.get('amount', 0) / 100
-        description = tx_data.get('description', 'Поповнення банки')
+    item = data.get("statementItem")
+    if not (isinstance(item, dict)
+            and isinstance(item.get("id"), str) and item["id"]
+            and isinstance(item.get("amount"), int)
+            and isinstance(item.get("time"), int)):
+        return jsonify({"status": "error"}), 400
 
-        # Використовуємо реальний час транзакції від Монобанку!
-        tx_time_unix = tx_data.get('time', datetime.now().timestamp())
-        current_time = datetime.fromtimestamp(tx_time_unix)
+    with psycopg.connect(DB_URL) as conn:
+        added = save_transaction(conn, item)
 
-        balance = tx_data.get('balance', 0) / 100
-
-        with psycopg.connect(DB_URL) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    'INSERT INTO transactions (description, amount, timestamp, balance) VALUES (%s, %s, %s, %s)',
-                    (description, amount, current_time, balance)
-                )
-
-        print(f"💾 Транзакцію збережено: {amount} UAH")
-
-    return jsonify({"status": "success"}), 200
+    return jsonify({"status": "success" if added else "duplicate"}), 200
 
 
-@app.route("/activate")
-def setup_webhook():
-    activate_webhook()
+@app.route("/activate/<secret>")
+def setup_webhook(secret):
+    check_secret(secret, ADMIN_SECRET)
+    if not activate_webhook(WEBHOOK_SECRET):
+        return jsonify({"status": "error"}), 502
     return redirect("/")
 
+
 if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    app.run(port=5000)
